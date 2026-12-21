@@ -148,10 +148,14 @@ jobs:
 
       - name: Install 7-Zip
         run: |
+          set -euo pipefail
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+            -exec grep -Il 'packages\.microsoft\.com' {} \; \
+            -delete
           sudo apt-get update -q
           sudo apt-get install -y -q p7zip-full
           7z | head -2
-
+          
       - name: Pack folders to zip and upload
         run: |
           set -euo pipefail
