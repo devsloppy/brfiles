@@ -1,0 +1,219 @@
+name: Release Black Russia assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      apiurl:
+        description: "API/CDN регион"
+        type: choice
+        options: [CIS, WORLD]
+        default: CIS
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      REGION: ${{ inputs.apiurl }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Download JSONs
+        run: |
+          set -euo pipefail
+          mkdir -p json
+          UA="Dalvik/2.1.0 (Linux; U; Android 13; Pixel 6 Build/TQ3A.230901.001)"
+          fetch() { curl -fsSL --retry 5 --retry-delay 3 -A "$UA" "$1" -o "$2" && jq -e . "$2" >/dev/null; }
+
+          ok=0
+          if [ "$REGION" = "WORLD" ]; then
+            APIS="https://api.black-russia.com/client/"
+          else
+            APIS="https://api.blackrussia.online/client/ https://api-backup111.blackrussia.online/client/"
+          fi
+
+          for api in $APIS; do
+            if fetch "${api}url-config.json" json/url-config.json; then
+              ok=1
+              break
+            fi
+          done
+          [ "$ok" = 1 ] || { echo "::error::url-config.json не скачался"; exit 1; }
+
+          CDN=$(jq -r --arg r "$REGION" '.[] | select(.region==$r) | .cdnUrl' json/url-config.json)
+          CDN_B=$(jq -r --arg r "$REGION" '.[] | select(.region==$r) | .cdnBackupUrl' json/url-config.json)
+          [ -n "$CDN" ] && [ "$CDN" != null ] || { echo "::error::нет cdnUrl для $REGION"; exit 1; }
+          echo "CDNS=${CDN},${CDN_B}" >> "$GITHUB_ENV"
+
+          ok=0
+          for c in "$CDN" "$CDN_B"; do
+            if fetch "${c%/}/app_routing.json" json/app_routing.json; then
+              ok=1
+              break
+            fi
+          done
+          [ "$ok" = 1 ] || { echo "::error::app_routing.json не скачался"; exit 1; }
+
+          LINE=$(jq -r '.site_line // (.lines | keys[0])' json/app_routing.json)
+          INDEX=$(jq -r --arg l "$LINE" '.lines[$l].index' json/app_routing.json)
+
+          ok=0
+          for c in "$CDN" "$CDN_B"; do
+            if fetch "${c%/}/${INDEX}" json/patch_index.json; then
+              ok=1
+              break
+            fi
+          done
+          [ "$ok" = 1 ] || { echo "::error::patch_index.json не скачался"; exit 1; }
+          jq -e '.files | length > 0' json/patch_index.json >/dev/null
+
+          SV=$(jq -r '.builds.google_play.required' json/app_routing.json)
+          IOS=$(jq -r '.builds.ios.required' json/app_routing.json)
+          MV=$(jq -r '.builds.rustore.required' json/app_routing.json)
+          COMMIT=$(jq -r '.hash_commit' json/patch_index.json)
+
+          {
+            echo "SV=$SV"
+            echo "IOS=$IOS"
+            echo "MV=$MV"
+            echo "COMMIT=$COMMIT"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "sv (Google play): $SV"
+            echo "iOS: $IOS"
+            echo "mv (rustore/play market): $MV"
+          } > notes.txt
+
+          cat notes.txt
+
+      - name: Download all files (cache + apk)
+        run: |
+          set -euo pipefail
+
+          downloaded=0
+          for i in 1 2 3; do
+            if python3 installassets.py \
+              --index-file json/patch_index.json \
+              --cdn "$CDNS" \
+              --all \
+              --with-apk \
+              --workers 6 \
+              --out assets; then
+              downloaded=1
+              break
+            fi
+            echo "попытка $i не завершилась, докачиваем..."
+            sleep 10
+          done
+          [ "$downloaded" = 1 ] || { echo "::error::не удалось скачать файлы"; exit 1; }
+
+          jq -r '.files[] | "\(.filesize) \(.path)"' json/patch_index.json |
+          while read -r size path; do
+            [ "$(stat -c %s "assets/$path")" = "$size" ] || {
+              echo "::error::битый/отсутствует $path"
+              exit 1
+            }
+          done
+
+          du -sh assets
+          df -h /
+
+      - name: Create release (JSONs + build numbers)
+        run: |
+          set -euo pipefail
+          TAG="build-${SV}-${COMMIT}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+          gh release delete "$TAG" --cleanup-tag -y 2>/dev/null || true
+          gh release create "$TAG" \
+            --title "Black Russia assets ${COMMIT} (${REGION})" \
+            --notes-file notes.txt \
+            json/url-config.json \
+            json/app_routing.json \
+            json/patch_index.json
+
+      - name: Install 7-Zip
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q p7zip-full
+          7z | head -2
+
+      - name: Pack folders to zip and upload
+        run: |
+          set -euo pipefail
+          LIMIT=2000000000
+          PART=1900m
+
+          pack() {
+            local name="$1" filter="$2" base="${1%.zip}" n cnt size
+            local -a files
+
+            jq -r ".files[] | select($filter) | .path" json/patch_index.json > "$name.list"
+            n=$(wc -l < "$name.list")
+            [ "$n" -gt 0 ] || { echo "::error::пустая группа $name"; exit 1; }
+
+            (cd assets && zip -9 -q -X "../$name" -@ < "../$name.list")
+
+            unzip -tq "$name" > /dev/null
+            cnt=$(unzip -Z1 "$name" | grep -vc '/$' || true)
+            [ "$cnt" -eq "$n" ] || {
+              echo "::error::$name: в zip $cnt файлов, ожидалось $n"
+              exit 1
+            }
+
+            size=$(stat -c %s "$name")
+            if [ "$size" -ge "$LIMIT" ]; then
+              mv "$name" "full.$name"
+              zip -q -s "$PART" "full.$name" --out "$name"
+              rm -f "full.$name"
+              7z t -bso0 -bsp0 "$name"
+              files=( "$base".z[0-9][0-9] "$name" )
+            else
+              files=( "$name" )
+            fi
+
+            ls -lh "${files[@]}"
+            gh release upload "$TAG" "${files[@]}" --clobber
+            rm -f "${files[@]}" "$name.list"
+            echo "$name: $n files, $size bytes, parts: ${#files[@]}"
+          }
+
+          pack textures.zip        '.rule_file|IN("astc","etc2")'
+          pack mesh.zip            '(.path|startswith("mesh/")) and .rule_file=="base"'
+          pack audio.zip           '.path|startswith("audio/")'
+          pack resources.zip       '.path|startswith("resources/")'
+          pack jsons.zip           '.path|startswith("jsons/")'
+          pack textures.logo.zip   '.rule_file|IN("with.logo.astc","with.logo.etc2")'
+          pack mesh.logo.zip       '.rule_file=="with.logo"'
+          pack textures.nologo.zip '.rule_file|IN("nologo.astc","nologo.etc2")'
+          pack mesh.nologo.zip     '.rule_file=="nologo"'
+
+      - name: Upload root files without zip
+        run: |
+          set -euo pipefail
+          jq -r '.files[] | select(.path | contains("/") | not) | .path' json/patch_index.json > root.list
+          cat root.list
+
+          while read -r p; do
+            gh release upload "$TAG" "assets/$p" --clobber
+          done < root.list
+
+      - name: Create and upload links.txt
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+            --jq '.assets[].browser_download_url' > links.txt
+
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/links.txt" >> links.txt
+          gh release upload "$TAG" links.txt --clobber
