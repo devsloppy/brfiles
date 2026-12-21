@@ -2,12 +2,6 @@ name: Release Black Russia assets
 
 on:
   workflow_dispatch:
-    inputs:
-      apiurl:
-        description: "API/CDN регион"
-        type: choice
-        options: [CIS, WORLD]
-        default: CIS
 
 permissions:
   contents: write
@@ -17,64 +11,67 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      REGION: ${{ inputs.apiurl }}
+      REGION: CIS
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - name: Download JSONs
         run: |
           set -euo pipefail
           mkdir -p json
+
+          API="https://api.blackrussia.online/client"
           UA="Dalvik/2.1.0 (Linux; U; Android 13; Pixel 6 Build/TQ3A.230901.001)"
-          fetch() { curl -fsSL --retry 5 --retry-delay 3 -A "$UA" "$1" -o "$2" && jq -e . "$2" >/dev/null; }
 
-          ok=0
-          if [ "$REGION" = "WORLD" ]; then
-            APIS="https://api.black-russia.com/client/"
-          else
-            APIS="https://api.blackrussia.online/client/ https://api-backup111.blackrussia.online/client/"
-          fi
+          fetch() {
+            curl -fsSL --retry 5 --retry-delay 3 -A "$UA" "$1" -o "$2" &&
+              jq -e . "$2" >/dev/null
+          }
 
-          for api in $APIS; do
-            if fetch "${api}url-config.json" json/url-config.json; then
-              ok=1
-              break
-            fi
-          done
-          [ "$ok" = 1 ] || { echo "::error::url-config.json не скачался"; exit 1; }
+          fetch "$API/url-config.json" json/url-config.json || {
+            echo "::error::url-config.json не скачался"
+            exit 1
+          }
 
-          CDN=$(jq -r --arg r "$REGION" '.[] | select(.region==$r) | .cdnUrl' json/url-config.json)
-          CDN_B=$(jq -r --arg r "$REGION" '.[] | select(.region==$r) | .cdnBackupUrl' json/url-config.json)
-          [ -n "$CDN" ] && [ "$CDN" != null ] || { echo "::error::нет cdnUrl для $REGION"; exit 1; }
+          fetch "$API/app_routing.json" json/app_routing.json || {
+            echo "::error::app_routing.json не скачался"
+            exit 1
+          }
+
+          CDN=$(jq -r '.[] | select(.region=="CIS") | .cdnUrl' json/url-config.json)
+          CDN_B=$(jq -r '.[] | select(.region=="CIS") | .cdnBackupUrl' json/url-config.json)
+
+          [ -n "$CDN" ] && [ "$CDN" != "null" ] || {
+            echo "::error::в url-config.json нет cdnUrl для CIS"
+            exit 1
+          }
+
           echo "CDNS=${CDN},${CDN_B}" >> "$GITHUB_ENV"
-
-          ok=0
-          for c in "$CDN" "$CDN_B"; do
-            if fetch "${c%/}/app_routing.json" json/app_routing.json; then
-              ok=1
-              break
-            fi
-          done
-          [ "$ok" = 1 ] || { echo "::error::app_routing.json не скачался"; exit 1; }
 
           LINE=$(jq -r '.site_line // (.lines | keys[0])' json/app_routing.json)
           INDEX=$(jq -r --arg l "$LINE" '.lines[$l].index' json/app_routing.json)
 
+          [ -n "$INDEX" ] && [ "$INDEX" != "null" ] || {
+            echo "::error::не найден путь к индексу в app_routing.json"
+            exit 1
+          }
+
           ok=0
           for c in "$CDN" "$CDN_B"; do
-            if fetch "${c%/}/${INDEX}" json/patch_index.json; then
+            [ -n "$c" ] && [ "$c" != "null" ] || continue
+            if fetch "${c%/}/${INDEX#/}" json/patch_index.json; then
               ok=1
               break
             fi
           done
-          [ "$ok" = 1 ] || { echo "::error::patch_index.json не скачался"; exit 1; }
+
+          [ "$ok" = 1 ] || {
+            echo "::error::patch_index.json не скачался с CDN"
+            exit 1
+          }
+
           jq -e '.files | length > 0' json/patch_index.json >/dev/null
 
           SV=$(jq -r '.builds.google_play.required' json/app_routing.json)
@@ -113,10 +110,15 @@ jobs:
               downloaded=1
               break
             fi
+
             echo "попытка $i не завершилась, докачиваем..."
             sleep 10
           done
-          [ "$downloaded" = 1 ] || { echo "::error::не удалось скачать файлы"; exit 1; }
+
+          [ "$downloaded" = 1 ] || {
+            echo "::error::не удалось скачать файлы"
+            exit 1
+          }
 
           jq -r '.files[] | "\(.filesize) \(.path)"' json/patch_index.json |
           while read -r size path; do
@@ -132,12 +134,13 @@ jobs:
       - name: Create release (JSONs + build numbers)
         run: |
           set -euo pipefail
+
           TAG="build-${SV}-${COMMIT}"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
 
           gh release delete "$TAG" --cleanup-tag -y 2>/dev/null || true
           gh release create "$TAG" \
-            --title "Black Russia assets ${COMMIT} (${REGION})" \
+            --title "Black Russia assets ${COMMIT} (CIS)" \
             --notes-file notes.txt \
             json/url-config.json \
             json/app_routing.json \
@@ -161,18 +164,24 @@ jobs:
 
             jq -r ".files[] | select($filter) | .path" json/patch_index.json > "$name.list"
             n=$(wc -l < "$name.list")
-            [ "$n" -gt 0 ] || { echo "::error::пустая группа $name"; exit 1; }
+
+            [ "$n" -gt 0 ] || {
+              echo "::error::пустая группа $name"
+              exit 1
+            }
 
             (cd assets && zip -9 -q -X "../$name" -@ < "../$name.list")
 
             unzip -tq "$name" > /dev/null
             cnt=$(unzip -Z1 "$name" | grep -vc '/$' || true)
+
             [ "$cnt" -eq "$n" ] || {
               echo "::error::$name: в zip $cnt файлов, ожидалось $n"
               exit 1
             }
 
             size=$(stat -c %s "$name")
+
             if [ "$size" -ge "$LIMIT" ]; then
               mv "$name" "full.$name"
               zip -q -s "$PART" "full.$name" --out "$name"
@@ -202,7 +211,10 @@ jobs:
       - name: Upload root files without zip
         run: |
           set -euo pipefail
-          jq -r '.files[] | select(.path | contains("/") | not) | .path' json/patch_index.json > root.list
+
+          jq -r '.files[] | select(.path | contains("/") | not) | .path' \
+            json/patch_index.json > root.list
+
           cat root.list
 
           while read -r p; do
@@ -212,6 +224,7 @@ jobs:
       - name: Create and upload links.txt
         run: |
           set -euo pipefail
+
           gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
             --jq '.assets[].browser_download_url' > links.txt
 
